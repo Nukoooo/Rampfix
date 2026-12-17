@@ -243,6 +243,7 @@ public class RampFix : IModSharpModule, IGameListener
 
     public void OnServerInit()
     {
+        Array.Clear(Moves);
         g_pGlobalVars = _modSharp.GetGlobals().GetAbsPtr();
     }
 
@@ -280,8 +281,7 @@ public class RampFix : IModSharpModule, IGameListener
         _modSharp.RemoveGameListener(this);
     }
 
-    private static readonly Vector[] LastValidPlaneNormal = new Vector[PlayerSlot.MaxPlayerCount];
-    private static readonly bool[]   DidTpm               = new bool[PlayerSlot.MaxPlayerCount];
+    private static readonly MoveState[] Moves = new MoveState[PlayerSlot.MaxPlayerCount];
 
     private const float RAMP_BUG_THRESHOLD = 0.98f;
 
@@ -316,20 +316,90 @@ public class RampFix : IModSharpModule, IGameListener
         return dirs;
     }
 
+    // Point is the hull origin at impact. Allow for solver separation, gravity
+    // and air input, but reject motion that no longer follows the slope.
+    private readonly record struct Contact(Vector Normal, Vector Point)
+    {
+        private const float MaxNormalSpeed = 24.0f; // units/s perpendicular to the slope
+
+        public bool Supports(Vector origin, Vector velocity)
+            => MathF.Abs(Normal.Z) is > STRAIGHT_WALL_Z and < GROUND_PLANE_Z
+               && MathF.Abs((origin - Point).Dot(Normal)) <= RAMP_PIERCE_DISTANCE
+               && MathF.Abs(velocity.Dot(Normal)) <= MaxNormalSpeed;
+    }
+
+    private struct MoveState
+    {
+        private const float MaxOriginGap = 0.25f; // units between consecutive moves
+
+        private uint   _pawn;
+        private Vector _lastEnd;
+        private bool   _missed;
+
+        public bool    Active;
+        public bool    DidTpm;
+        public Contact Support;
+        public Contact Candidate;
+        public bool    Riding => Active && Support.Normal != default;
+
+        public void Begin(uint pawn, Vector origin, Vector velocity)
+        {
+            // A replacement pawn, an unfinished move or a teleport invalidates
+            // support even when the new position lies on the same plane.
+            if (Active || _pawn != pawn
+                || (origin - _lastEnd).LengthSqr() > MaxOriginGap * MaxOriginGap
+                || !Support.Supports(origin, velocity))
+            {
+                Support = default;
+            }
+
+            _pawn     = pawn;
+            Active    = true;
+            DidTpm    = false;
+            Candidate = default;
+        }
+
+        public void Finish(Vector origin, Vector velocity)
+        {
+            if (!DidTpm)
+            {
+                this = default;
+                return;
+            }
+
+            // Only the completed move can confirm contact for the next one.
+            if (Candidate.Supports(origin, velocity))
+            {
+                Support = Candidate;
+                _missed = false;
+            }
+            else if (!_missed && Support.Supports(origin, velocity))
+            {
+                // Bridge one empty sweep or a repaired seam on the same slope.
+                _missed = true;
+            }
+            else
+            {
+                Support = default;
+            }
+
+            _lastEnd = origin;
+            Active   = false;
+        }
+    }
+
     private static void OnPreProcessMovement(IPlayerProcessMoveForwardParams obj)
     {
-        var slot = obj.Client.Slot;
-        DidTpm[slot] = false;
+        var slot = obj.Client.Slot.AsPrimitive();
+        if (slot < Moves.Length)
+            Moves[slot].Begin(obj.Pawn.Handle.GetValue(), obj.AbsOrigin, obj.Velocity);
     }
 
     private static void OnPostProcessMovement(IPlayerProcessMoveForwardParams obj)
     {
-        var slot = obj.Client.Slot;
-
-        if (!DidTpm[slot])
-        {
-            LastValidPlaneNormal[slot] = default;
-        }
+        var slot = obj.Client.Slot.AsPrimitive();
+        if (slot < Moves.Length)
+            Moves[slot].Finish(obj.AbsOrigin, obj.Velocity);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -409,7 +479,7 @@ public class RampFix : IModSharpModule, IGameListener
     [SkipLocalsInit]
     private static unsafe bool PreTryPlayerMove(nint        service,
                                                 nint        pawn,
-                                                PlayerSlot  slot,
+                                                ref MoveState move,
                                                 MoveData*   mv,
                                                 Vector*     pFirstDest,
                                                 CGameTrace* pFirstTrace,
@@ -439,7 +509,10 @@ public class RampFix : IModSharpModule, IGameListener
 
         var test = stackalloc CGameTrace[1];
 
-        ref var lastPlane = ref LastValidPlaneNormal[slot]; // single bounds check for the whole method
+        // Bumps in this simulation must not update the previous move's support.
+        var riding     = move.Riding;
+        var lastPlane  = move.Support.Normal;
+        move.Candidate = default;
 
         // The hook rejects grounded pawns before entering this method, and we do not re-enter
         // engine movement code while simulating.
@@ -451,17 +524,36 @@ public class RampFix : IModSharpModule, IGameListener
         {
             end = start + (velocity * timeLeft);
 
-            Vector pmN; // pm->PlaneNormal, unit-length or exactly zero
-
-            if (pFirstDest != null && *pFirstDest == end)
+            var supplied = pFirstDest != null && pFirstTrace != null && *pFirstDest == end;
+            if (supplied)
             {
                 *pm = *pFirstTrace;
-                pmN = pm->PlaneNormal.Normalized();
             }
             else
             {
                 TracePlayerBBox(&start, &end, &ray, filter, pm);
+            }
 
+            if (!riding && pm->Fraction >= 1.0f)
+                break;
+
+            var basicValid = IsTraceBasicallyValid(pm);
+            var pmN = pm->PlaneNormal.Normalized();
+
+            // Curved ramps can span multiple faces in one move. Follow the
+            // last unshifted sweep before the first speculative correction.
+            if (!overrodeTpm && basicValid && pm->Fraction is >= 0 and < 1
+                && pm->PlaneNormal.LengthSqr() > 0.99f * 0.99f)
+            {
+                move.Candidate = new Contact(pmN, pm->EndPosition);
+            }
+
+            // Let the engine resolve first contact, including a ramp's end wall.
+            if (!riding)
+                break;
+
+            if (!supplied)
+            {
                 if (start == end)
                 {
                     // Nothing left to sweep. start/velocity/timeLeft can no longer change, so every
@@ -470,8 +562,7 @@ public class RampFix : IModSharpModule, IGameListener
                     break;
                 }
 
-                var basicValid = IsTraceBasicallyValid(pm);
-                var verified   = -1;
+                var verified = -1;
 
                 if (basicValid && MathF.Abs(pm->Fraction - 1.0f) < FLT_EPSILON)
                 {
@@ -489,8 +580,6 @@ public class RampFix : IModSharpModule, IGameListener
                 }
 
                 var lastN = lastPlane; // already unit-length, no sqrt
-                pmN = pm->PlaneNormal.Normalized();
-
                 var normalChanged = pmN.Dot(lastN) < RAMP_BUG_THRESHOLD;
                 var stuck         = potentiallyStuck && pm->Fraction == 0.0f;
 
@@ -821,34 +910,28 @@ public class RampFix : IModSharpModule, IGameListener
 
         var slot = CBasePlayerPawn_GetPlayerSlot(outer);
 
-        if (slot == byte.MaxValue)
+        if (slot >= Moves.Length)
         {
             CCSPlayer_MovementService_TryPlayerMoveOriginal(servicePtr, mv, pFirstDest, pFirstTrace, pIsSurfing);
 
             return;
         }
 
-        DidTpm[slot] = true;
-
-        if (mv->Velocity.LengthSqr() == 0)
+        ref var move = ref Moves[slot];
+        if (!move.Active || g_pGlobalVars == 0 || mv->Velocity.LengthSqr() == 0 || CBaseEntity_IsOnGround(outer)
+            || CBaseEntity_GetMovetype(outer) != MoveType.Walk)
         {
-            CCSPlayer_MovementService_TryPlayerMoveOriginal(servicePtr, mv, pFirstDest, pFirstTrace, pIsSurfing);
-
-            return;
-        }
-
-        if (CBaseEntity_IsOnGround(outer))
-        {
-            LastValidPlaneNormal[slot] = default;
+            move = default;
 
             CCSPlayer_MovementService_TryPlayerMoveOriginal(servicePtr, mv, pFirstDest, pFirstTrace, pIsSurfing);
 
             return;
         }
 
+        move.DidTpm = true;
         var overrode = PreTryPlayerMove(servicePtr,
                                         outer,
-                                        slot,
+                                        ref move,
                                         mv,
                                         pFirstDest,
                                         pFirstTrace,
@@ -885,17 +968,12 @@ public class RampFix : IModSharpModule, IGameListener
 
         var slot = CBasePlayerPawn_GetPlayerSlot(outer);
 
-        if (slot == byte.MaxValue)
+        if (slot >= Moves.Length || !Moves[slot].Riding)
         {
             goto original;
         }
 
-        var lastN = LastValidPlaneNormal[slot]; // invariant: unit-length or zero
-
-        if (lastN == default || lastN.Z > GROUND_PLANE_Z)
-        {
-            goto original;
-        }
+        var lastN = Moves[slot].Support.Normal;
 
         var ray = CreatePlayerHullRay(servicePtr);
 
