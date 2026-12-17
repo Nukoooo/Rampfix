@@ -329,38 +329,48 @@ public class RampFix : IModSharpModule, IGameListener
     private struct RampMove
     {
         public uint    Pawn;
-        public bool    Active, DidTpm;
-        public Vector  Origin, Previous, Next;
+        public bool    Active, DidTpm, ContinuedSlope, HitSlope;
+        public Vector  Origin, Previous, Next, ContactEnd;
         public Support Result;
     }
 
     private static bool IsSlope(Vector normal)
         => MathF.Abs(normal.Z) is > STRAIGHT_WALL_Z and < GROUND_PLANE_Z;
 
+    private static void BeginMovement(ref RampMove move, uint pawn, Vector origin)
+    {
+        // Freeze the original position and direction across all trial moves.
+        // A newly encountered face cannot authorize its own correction.
+        var samePawn = !move.Active && move.Pawn == pawn;
+        var previous = samePawn ? move.Next : default;
+
+        // A seam can be the very first collision after a movement boundary.
+        // A cached normal by itself is insufficient evidence of continuity.
+        var continued = samePawn && move.DidTpm && move.HitSlope && move.ContactEnd.Equals(origin);
+        move = new RampMove
+        {
+            Pawn = pawn, Active = true, Origin = origin, ContinuedSlope = continued,
+            Previous = previous, Next = previous,
+            Result = IsSlope(previous) ? Support.Unchecked : Support.NoSlope
+        };
+    }
+
     private static void OnPreProcessMovement(IPlayerProcessMoveForwardParams obj)
     {
         var slot = obj.Client.Slot.AsPrimitive();
         if (slot >= Moves.Length) return;
 
-        // Freeze the original position and direction across all trial moves.
-        // A newly encountered face cannot authorize its own correction.
-        ref var move = ref Moves[slot];
-        var pawn = obj.Pawn.Handle.GetValue();
-        var previous = !move.Active && move.Pawn == pawn ? move.Next : default;
-        move = new RampMove
-        {
-            Pawn = pawn, Active = true, Origin = obj.AbsOrigin,
-            Previous = previous, Next = previous,
-            Result = IsSlope(previous) ? Support.Unchecked : Support.NoSlope
-        };
+        BeginMovement(ref Moves[slot], obj.Pawn.Handle.GetValue(), obj.AbsOrigin);
     }
 
     private static void OnPostProcessMovement(IPlayerProcessMoveForwardParams obj)
     {
         var slot = obj.Client.Slot.AsPrimitive();
         if (slot >= Moves.Length) return;
+
         ref var move = ref Moves[slot];
         if (!move.DidTpm) move.Next = default;
+        if (move.HitSlope && !move.ContactEnd.Equals(obj.AbsOrigin)) move.HitSlope = false;
         move.Active = false;
     }
 
@@ -469,6 +479,53 @@ public class RampFix : IModSharpModule, IGameListener
         @out = normal * backoff + @in;
     }
 
+    // After the regular search fails, extend it by one pierce distance
+    // along the verified slope normal only. A clear path alone cannot
+    // establish that there is a second ramp face beyond the lip.
+    private static unsafe bool TryAdjacentRamp(Vector start, Vector end, Vector slope,
+                                                CGameTrace* wall, TraceShapeRay* ray, CTraceFilter* filter,
+                                                CGameTrace* pierce, CGameTrace* connection)
+    {
+        var wallNormal = wall->PlaneNormal.Normalized();
+        var stepSize = RAMP_PIERCE_DISTANCE / RAMP_PIERCE_STEPS;
+        for (var step = 1; step <= RAMP_PIERCE_STEPS; step++)
+        {
+            var distance = RAMP_PIERCE_DISTANCE + step * stepSize;
+            var offset = slope * distance;
+            var liftedStart = start + offset;
+            var liftedEnd = end + offset;
+            TracePlayerBBox(&liftedStart, &liftedEnd, ray, filter, pierce);
+
+            if (!IsTraceBasicallyValid(pierce) || !(pierce->Fraction > wall->Fraction && pierce->Fraction < 1)
+                || !(pierce->PlaneNormal.LengthSqr() > 0.99f * 0.99f))
+                continue;
+
+            var face = pierce->PlaneNormal.Normalized();
+            var depth = (wall->EndPosition - pierce->EndPosition).Dot(wallNormal);
+
+            // Require a continuous surfable face turning into the path, just
+            // behind the wall. Never extend the allowance through the wall.
+            if (!IsSlope(face) || face.Dot(slope) < RAMP_BUG_THRESHOLD
+                || face.Dot(wallNormal) <= slope.Dot(wallNormal)
+                || !(depth is > 0 and <= RAMP_PIERCE_DISTANCE))
+                continue;
+
+            TracePlayerBBox(&start, &liftedStart, ray, filter, connection);
+            if (connection->StartInSolid || connection->Fraction != 1.0f)
+                return false;
+            if (!VerifyTraceEndNotStuck(pierce, ray, filter))
+                continue;
+
+            TracePlayerBBox(&pierce->EndPosition, &end, ray, filter, connection);
+            if (!IsValidMovementTrace(connection, ray, filter)
+                || (connection->Fraction < 1 && connection->PlaneNormal.Normalized().Dot(face) < RAMP_BUG_THRESHOLD))
+                continue;
+
+            return true;
+        }
+        return false;
+    }
+
     [SkipLocalsInit]
     private static unsafe bool PreTryPlayerMove(nint        service,
                                                 nint        pawn,
@@ -510,6 +567,13 @@ public class RampFix : IModSharpModule, IGameListener
         var isWalkingInAir = CBaseEntity_GetMovetype(pawn) == MoveType.Walk;
 
         var overrodeTpm = false;
+        var touchedSlope = false;
+
+        // Use prior contact for the first sweep only, while moving into the
+        // slope. HasRampSupport must still verify the hull at this origin.
+        var continued = move.ContinuedSlope && start.Equals(move.Origin) && velocity.Dot(lastPlane) <= 0;
+        move.ContinuedSlope = false;
+        move.HitSlope = false;
 
         for (var bumpCount = 0u; bumpCount < 4; bumpCount++)
         {
@@ -533,7 +597,10 @@ public class RampFix : IModSharpModule, IGameListener
             var pmN = pm->PlaneNormal.Normalized();
             if (!overrodeTpm && basicValid && pm->Fraction is >= 0 and < 1
                 && pm->PlaneNormal.LengthSqr() > 0.99f * 0.99f)
+            {
                 move.Next = IsSlope(pmN) ? pmN : default;
+                move.HitSlope = pmN.Z is > STRAIGHT_WALL_Z and < GROUND_PLANE_Z;
+            }
 
             if (move.Result == Support.NoSlope)
                 break;
@@ -589,6 +656,7 @@ public class RampFix : IModSharpModule, IGameListener
                     test[0] = default;
 
                     var offsetDirections = OffsetDirections;
+                    var found = false;
 
                     for (var d = 0; d < offsetDirections.Length; d++)
                     {
@@ -710,42 +778,56 @@ public class RampFix : IModSharpModule, IGameListener
                                 continue;
                             }
 
-                            *pm = *pierce;
-
-                            var denomSq = (end - start).LengthSqr();
-
-                            if (denomSq > 1e-12f)
-                            {
-                                var deltaSq = (pierce->EndPosition - pierce->StartPosition).LengthSqr();
-
-                                // sqrt(a)/sqrt(b) == sqrt(a/b): one sqrt instead of two
-                                pm->Fraction = Math.Clamp(MathF.Sqrt(deltaSq / denomSq), 0.0f, 1.0f);
-                            }
-                            else
-                            {
-                                pm->Fraction = 0.0f;
-                            }
-
-                            pm->EndPosition = test->EndPosition;
-
-                            if (pierce->PlaneNormal.LengthSqr() > 0.0f)
-                            {
-                                pm->PlaneNormal = pierce->PlaneNormal;
-                                lastPlane       = pierce->PlaneNormal.Normalized();
-                            }
-                            else
-                            {
-                                pm->PlaneNormal = test->PlaneNormal;
-                                lastPlane       = test->PlaneNormal.Normalized();
-                            }
-
-                            overrodeTpm = true;
-
-                            // *pm's normal was just replaced; lastPlane already holds its unit form.
-                            pmN = lastPlane;
-
+                            found = true;
                             break;
                         }
+                    }
+
+                    // The preceding contact may be on either side of the move boundary.
+                    if (!found && !overrodeTpm && basicValid
+                        && (touchedSlope || (bumpCount == 0 && continued))
+                        && pm->Fraction is > 0 and < 1 && MathF.Abs(pmN.Z) < STRAIGHT_WALL_Z
+                        && pm->PlaneNormal.LengthSqr() > 0.99f * 0.99f
+                        && lastN.Dot(move.Previous) >= RAMP_BUG_THRESHOLD)
+                    {
+                        found = TryAdjacentRamp(start, end, lastN, pm, &ray, filter, pierce, test);
+                    }
+
+                    if (found)
+                    {
+                        *pm = *pierce;
+
+                        var denomSq = (end - start).LengthSqr();
+
+                        if (denomSq > 1e-12f)
+                        {
+                            var deltaSq = (pierce->EndPosition - pierce->StartPosition).LengthSqr();
+
+                            // sqrt(a)/sqrt(b) == sqrt(a/b): one sqrt instead of two
+                            pm->Fraction = Math.Clamp(MathF.Sqrt(deltaSq / denomSq), 0.0f, 1.0f);
+                        }
+                        else
+                        {
+                            pm->Fraction = 0.0f;
+                        }
+
+                        pm->EndPosition = test->EndPosition;
+
+                        if (pierce->PlaneNormal.LengthSqr() > 0.0f)
+                        {
+                            pm->PlaneNormal = pierce->PlaneNormal;
+                            lastPlane       = pierce->PlaneNormal.Normalized();
+                        }
+                        else
+                        {
+                            pm->PlaneNormal = test->PlaneNormal;
+                            lastPlane       = test->PlaneNormal.Normalized();
+                        }
+
+                        overrodeTpm = true;
+
+                        // *pm's normal was just replaced; lastPlane already holds its unit form.
+                        pmN = lastPlane;
                     }
                 }
 
@@ -759,6 +841,9 @@ public class RampFix : IModSharpModule, IGameListener
                 potentiallyStuck = pm->Fraction == 0.0f;
             }
 
+            touchedSlope = basicValid && !overrodeTpm && pm->Fraction is >= 0 and < 1
+                           && pm->PlaneNormal.LengthSqr() > 0.99f * 0.99f
+                           && pmN.Z is > STRAIGHT_WALL_Z and < GROUND_PLANE_Z;
             var fraction = pm->Fraction;
 
             // original: fraction * |velocity| > 0.03125 - squared to avoid the sqrt
@@ -930,6 +1015,10 @@ public class RampFix : IModSharpModule, IGameListener
                                         out var tpmVelocity);
 
         CCSPlayer_MovementService_TryPlayerMoveOriginal(servicePtr, mv, pFirstDest, pFirstTrace, pIsSurfing);
+
+        // Never carry a speculative repair into the next move as a real hit.
+        if (overrode) move.HitSlope = false;
+        if (move.HitSlope) move.ContactEnd = mv->AbsOrigin;
 
         if (overrode && PostTryPlayerMove(mv, ref tpmOrigin, ref tpmVelocity))
         {
