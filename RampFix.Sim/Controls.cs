@@ -1,9 +1,11 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
+using ValveResourceFormat.ResourceTypes.RubikonPhysics.Shapes;
 using static RampFix.Sim.Physics;
 
 namespace RampFix.Sim;
 
-// Convex controls use the same AABB kernel as workshop hulls, never scripted hit results.
+// Use the same AABB kernels as workshop geometry, never scripted hit results.
 internal static class Controls
 {
     private static Collider Prism(float x0, float x1, float height, float gradient, Placement? pose = null)
@@ -17,6 +19,39 @@ internal static class Controls
         ];
         return new(vertices, new(x0, -y, bottom), new(x1, y, high), new((x0 + x1) / 2, 0, (bottom + height) / 2),
             pose ?? Placement.Identity);
+    }
+
+    private static void CheckRampExit()
+    {
+        // Two triangles sharing the crest edge: a vertical end cap and its
+        // incoming slope. A convex hull would blend the normals at this edge.
+        Vector3 min = new(-256, -128, -160), max = new(0, 128, 0);
+        ReadOnlySpan<Vector3> points = [default, new(0, -128, -160), new(0, 128, -160), new(-256, 0, 0)];
+        ReadOnlySpan<int> indices = [0, 1, 2, 0, 3, 1];
+        var faces = MemoryMarshal.Cast<int, Mesh.Triangle>(indices);
+        var leaf = new Mesh.Node(min, max, Mesh.NodeType.Leaf, (uint)faces.Length, 0);
+        var ramp = new Collider(points, faces, [leaf], min, max, 0, Placement.Identity);
+        var open = new World([ramp]);
+        var wall = new World([ramp, Prism(8, 10, 128, 0)]);
+
+        var normal = Vector3.Normalize(new Vector3(0, -1.25f, 1));
+        var edge = new Edge(default, normal, Vector3.UnitX, false);
+        foreach (float phase in (ReadOnlySpan<float>)[0.28125f, 0.3125f, 0.34375f])
+        {
+            // Establish real contact on tick one, cross the cap and leave
+            // support on tick two. The approach must not bypass a wall behind it.
+            var profile = new Profile("exit", 3200, 1000, true, false, phase);
+            float x = -16 - (1 + phase) * profile.Speed * Stock.Dt;
+            var start = new Vector3(x, -30, -17.5f) + normal * 0.0625f;
+            var course = new Course(edge, profile, start, new(profile.Speed, 640, 790), default, Surface.Other, default, default);
+            var (stock, fix) = Experiment.Compare(open, course);
+            if (!stock.Bad(profile.Speed) || fix.Bad(profile.Speed) || fix.MinAlong < 0.99f * profile.Speed || fix.End.X <= 16)
+                throw new InvalidDataException($"Ramp exit failed at {phase}: {stock.MinAlong} -> {fix.MinAlong}, {fix.End}");
+
+            var (_, blocked) = Experiment.Compare(wall, course);
+            if (blocked.Changed || blocked.End.X > -8)
+                throw new InvalidDataException($"Exit bypassed a wall at {phase}: {blocked.End}");
+        }
     }
 
     internal static void Run()
@@ -46,6 +81,7 @@ internal static class Controls
 
         var normal = Vector3.Normalize(new Vector3(0, -2, 1));
         var edge = new Edge(default, normal, Vector3.UnitX, true);
+        CheckRampExit();
         Console.WriteLine("normal_step,pairs,stock_bad,fix_bad,recovered,new_bad,overrides,wall_pass");
         foreach (float step in (ReadOnlySpan<float>)[0, 0.01f, 0.03125f, 0.0625f, 0.1f, 0.14f, 0.2f, 0.3f, 0.5f, 32])
         {

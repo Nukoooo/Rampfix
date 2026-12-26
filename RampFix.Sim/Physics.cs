@@ -152,12 +152,15 @@ internal static unsafe class Physics
         internal bool HasWings => wings.Length > 0;
 
         internal Collider(Mesh mesh, ReadOnlySpan<Vector3> points, ReadOnlySpan<Mesh.Triangle> faces, Placement placement)
-            : this(points, mesh.Min, mesh.Max, default, placement)
+            : this(points, faces, mesh.ParseNodes(), mesh.Min, mesh.Max, mesh.Flags, placement) { }
+
+        internal Collider(ReadOnlySpan<Vector3> points, ReadOnlySpan<Mesh.Triangle> faces, ReadOnlySpan<Mesh.Node> tree,
+                          Vector3 min, Vector3 max, uint meshFlags, Placement placement)
+            : this(points, min, max, default, placement)
         {
-            var tree = mesh.ParseNodes();
             nodeCount = tree.Length;
             triangles = faces.ToArray();
-            flags = mesh.Flags;
+            flags = meshFlags;
             foreach (var t in triangles)
                 if ((uint)t.X >= points.Length || (uint)t.Y >= points.Length || (uint)t.Z >= points.Length)
                     throw new InvalidDataException("Out-of-range mesh vertex");

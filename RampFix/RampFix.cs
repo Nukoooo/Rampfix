@@ -627,6 +627,7 @@ public partial class RampFix : IModSharpModule, IGameListener
         Prediction prediction = default;
         var followBudget = 0;
         var touchedSlope = false;
+        var crossedLip = false;
 
         // Use prior contact for the first sweep only, while moving into the
         // slope. HasRampSupport must still verify the hull at this origin.
@@ -667,6 +668,13 @@ public partial class RampFix : IModSharpModule, IGameListener
             if (prediction.Repaired)
             {
                 if (!basicValid) return default;
+                if (crossedLip)
+                {
+                    // Only the very next, unmodified sweep can prove a free exit.
+                    prediction.TangentExit = pm->Fraction == 1
+                        && MathF.Abs(velocity.Dot(move.Previous)) <= 2 * MovementSkin;
+                    crossedLip = false;
+                }
                 // Reuse native clip separation only on immediate re-contact.
                 // A successful tangent sweep needs no additional displacement.
                 if (numPlanes == 1 && pm->Fraction < 1 && pmN.Dot(planes[0]) >= RAMP_BUG_THRESHOLD
@@ -735,6 +743,12 @@ public partial class RampFix : IModSharpModule, IGameListener
                     prediction.BlockedSlope = blockedSlope;
                     prediction.Obstacle = !IsSlope(pmN);
                     prediction.FirstImpact = bumpCount == 0;
+                    // A ramp end cap can report a wall. Require a skin-sized
+                    // offset to hit the continuing face beyond that wall plane.
+                    crossedLip = adjacentWall && pm->Fraction > raw->Fraction && pm->Fraction < 1
+                        && pm->PlaneNormal.Z > STRAIGHT_WALL_Z
+                        && (pm->StartPosition - start).LengthSqr() <= SkinSquared
+                        && (raw->EndPosition - pm->EndPosition).Dot(pmN) > MovementSkin;
                     // A clean continuation of the actual clip can run off a
                     // crest. No lift, new direction or launch is allowed there.
                     prediction.TangentExit = touchedSlope && !prediction.Obstacle
@@ -853,8 +867,9 @@ public partial class RampFix : IModSharpModule, IGameListener
     }
 
     private static unsafe bool ImprovesMovement(MoveData* mv, in Prediction p, Vector slope,
-                                                 TraceShapeRay* ray, CTraceFilter* filter)
+                                                 TraceShapeRay* ray, CTraceFilter* filter, out bool leftRamp)
     {
+        leftRamp = false;
         var speedSq = p.Velocity.LengthSqr();
         var nativeSq = mv->Velocity.LengthSqr();
         var inputSq = p.Incoming.LengthSqr();
@@ -910,7 +925,19 @@ public partial class RampFix : IModSharpModule, IGameListener
         TracePlayerBBox(&from, &to, ray, filter, support);
         if (!IsTraceBasicallyValid(support)) return false;
         if (support->Fraction == 1)
-            return p.TangentExit && MathF.Abs(travel.Dot(slope)) <= RAMP_PIERCE_DISTANCE;
+        {
+            if (!p.TangentExit || !(MathF.Abs(travel.Dot(slope)) <= RAMP_PIERCE_DISTANCE)) return false;
+            if (p.Obstacle)
+            {
+                // With no landing to verify, the corrected chord itself must
+                // clear the lip at player height, not just on the raised sweep.
+                var start = p.Start;
+                TracePlayerBBox(&start, &from, ray, filter, support);
+                if (!IsTraceBasicallyValid(support) || support->Fraction < 1) return false;
+            }
+            leftRamp = true;
+            return true;
+        }
         var face = support->PlaneNormal.Normalized();
         var separation = p.Velocity.Dot(face);
         return IsSlope(face) && face.Dot(slope) >= RAMP_BUG_THRESHOLD
@@ -977,11 +1004,11 @@ public partial class RampFix : IModSharpModule, IGameListener
 
         // Never carry a speculative repair into the next move as a real hit.
         move.HitSlope = false;
-        if (!ImprovesMovement(mv, prediction, move.Previous, ray, filter)) return false;
+        if (!ImprovesMovement(mv, prediction, move.Previous, ray, filter, out var leftRamp)) return false;
 
         mv->AbsOrigin = prediction.End;
         mv->Velocity = prediction.Velocity;
-        move.Next = move.Previous;
+        move.Next = leftRamp ? default : move.Previous;
         return true;
     }
 
