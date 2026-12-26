@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Link the actual prediction and acceptance code. Nothing in this project ships with the plugin. -->
+    <Compile Include="../RampFix/*.cs" Link="Plugin/%(Filename)%(Extension)" />
+    <PackageReference Include="ModSharp.Sharp.Shared" Version="2.1.227" />
+    <PackageReference Include="ValveResourceFormat" Version="21.2.7894" />
+  </ItemGroup>
+</Project>
